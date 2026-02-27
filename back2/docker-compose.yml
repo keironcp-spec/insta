@@ -1,0 +1,144 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: autoposter-db
+    restart: always
+    environment:
+      POSTGRES_DB: autoposter
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres_secure_password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - autoposter-net
+
+  # Redis Queue
+  redis:
+    image: redis:7-alpine
+    container_name: autoposter-redis
+    restart: always
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - autoposter-net
+
+  # Backend API Server
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: autoposter-backend
+    restart: always
+    environment:
+      NODE_ENV: production
+      SERVER_HOST: "0.0.0.0"
+      SERVER_PORT: "3000"
+      DB_URL: "postgresql://postgres:${DB_PASSWORD:-postgres_secure_password}@postgres:5432/autoposter"
+      REDIS_URL: "redis://redis:6379"
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-change-this-encryption-key-in-production}
+      JWT_SECRET: ${JWT_SECRET:-change-this-jwt-secret-in-production}
+      WORKER_COUNT: "10"
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - uploads_data:/app/uploads
+      - sessions_data:/app/sessions
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    networks:
+      - autoposter-net
+
+  # Additional Worker Instances (scale up for more parallelism)
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    restart: always
+    environment:
+      NODE_ENV: production
+      DB_URL: "postgresql://postgres:${DB_PASSWORD:-postgres_secure_password}@postgres:5432/autoposter"
+      REDIS_URL: "redis://redis:6379"
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-change-this-encryption-key-in-production}
+      WORKER_COUNT: "5"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - sessions_data:/app/sessions
+    deploy:
+      replicas: 2
+    networks:
+      - autoposter-net
+
+  # Nginx Reverse Proxy with TLS
+  nginx:
+    image: nginx:alpine
+    container_name: autoposter-nginx
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+      - certbot_data:/var/www/certbot:ro
+    depends_on:
+      - backend
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - autoposter-net
+
+  # Certbot for auto TLS renewal
+  certbot:
+    image: certbot/certbot
+    container_name: autoposter-certbot
+    volumes:
+      - ./ssl:/etc/letsencrypt
+      - certbot_data:/var/www/certbot
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done;'"
+    networks:
+      - autoposter-net
+
+volumes:
+  postgres_data:
+  redis_data:
+  uploads_data:
+  sessions_data:
+  certbot_data:
+
+networks:
+  autoposter-net:
+    driver: bridge
